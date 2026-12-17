@@ -417,3 +417,150 @@ test("scheduled expiry removes demand at 10 minutes and wakes the device at 20",
   expect((await rows("devices"))[0].lastRequestId).toBeUndefined();
   expect((await me("student")).state).toBe("none");
 });
+
+test("gateway retries share one receipt and one scheduled offer pass", async () => {
+  const { t, auth, rows, pending, accept } = await setup(3);
+  const input = (device) => ({
+    ...auth("", device),
+    pointId,
+    idempotencyKey: key(),
+  });
+  const first = input("first");
+  const enqueue = (args) => t.mutation(api.student.enqueue, args);
+  const receipts = await Promise.all(
+    [first, first, ...Array.from({ length: 7 }, () => input(key()))].map(
+      enqueue,
+    ),
+  );
+  expect(receipts[0]).toEqual(receipts[1]);
+  expect(new Set(receipts.map((r) => r.request.id)).size).toBe(8);
+  expect((await t.mutation(api.student.createRequest, first)).request).toEqual(
+    receipts[0].request,
+  );
+  expect(await rows("offerWork")).toHaveLength(1);
+  await vi.advanceTimersByTimeAsync(400);
+  await t.finishInProgressScheduledFunctions();
+  expect(await rows("offerWork")).toHaveLength(0);
+  const offers = await pending();
+  expect(offers).toHaveLength(2);
+  const trips = await Promise.all([accept("d0"), accept("d1")]);
+  expect(trips.map((x) => x.assignment.reservedCount)).toEqual([4, 4]);
+  expect(
+    new Set((await rows("assignments")).flatMap((x) => x.reservedRequestIds))
+      .size,
+  ).toBe(8);
+});
+
+test("one rolling budget across all lanes, including legacy requests", async () => {
+  const { t, auth, rows } = await setup(0);
+  const enqueue = () =>
+    t.mutation(api.student.enqueue, {
+      ...auth("", key()),
+      pointId,
+      idempotencyKey: key(),
+    });
+  const first = await enqueue();
+  await t.run((c) => c.db.patch(first.request.id, { rateLane: undefined }));
+  await Promise.all(Array.from({ length: 99 }, enqueue));
+  await expect(enqueue()).rejects.toThrow(/RATE_LIMITED/);
+  expect(await rows("requests")).toHaveLength(100);
+  vi.setSystemTime(Date.parse(first.request.createdAt) + 10000);
+  await enqueue();
+  expect(await rows("requests")).toHaveLength(101);
+});
+
+test("Lagos daily stats include compacted and new terminal rows exactly once", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2026-04-04T22:55:00Z"));
+  const { t, as, join } = await setup(0);
+  const overview = () => as("admin").query(api.admin.overview, {});
+  const close = async (status) => {
+    const r = await join();
+    await t.run((c) =>
+      c.db.patch(r.request.id, { status, closedAt: Date.now() }),
+    );
+  };
+  await close("picked_up");
+  const compact = () => t.mutation(internal.internal.compactToday, {});
+  await compact();
+  await close("expired");
+  const counts = { pickupsToday: 1, expiredToday: 1 };
+  expect((await overview()).stats).toMatchObject(counts);
+  await compact();
+  await compact();
+  expect((await overview()).stats).toMatchObject(counts);
+  vi.setSystemTime(lagosMidnight(Date.now()) + 86400000);
+  expect((await overview()).stats).toMatchObject({
+    pickupsToday: 0,
+    expiredToday: 0,
+  });
+});
+
+test("new offers rank by demand and keep the fourth driver free until another group exists", async () => {
+  const { t, auth, pending } = await setup(4);
+  for (const [pointId, n] of [
+    ["agric", 3],
+    ["downhill", 7],
+    ["uphill", 8],
+  ]) {
+    for (let i = 0; i < n; i++)
+      await t.mutation(api.student.enqueue, {
+        ...auth("", key()),
+        pointId,
+        idempotencyKey: key(),
+      });
+  }
+  await t.mutation(internal.internal.expireRecommendations, {});
+  expect((await pending()).map((o) => o.pointId)).toEqual([
+    "uphill",
+    "uphill",
+    "downhill",
+  ]);
+  await t.mutation(api.student.enqueue, {
+    ...auth("", key()),
+    pointId: "agric",
+    idempotencyKey: key(),
+  });
+  await vi.advanceTimersByTimeAsync(400);
+  await t.finishInProgressScheduledFunctions();
+  expect((await pending()).map((o) => o.pointId)).toEqual([
+    "uphill",
+    "uphill",
+    "downhill",
+    "agric",
+  ]);
+});
+
+test("overview crosses the former queue and daily count limits", async () => {
+  const { t, as } = await setup(0);
+  await t.run(async (c) => {
+    const now = Date.now();
+    await c.db.insert("dailyStats", {
+      day: lagosMidnight(now),
+      pickups: 4000,
+      expired: 1001,
+    });
+    for (let i = 0; i < 1001; i++) {
+      const deviceId = await c.db.insert("devices", {
+        tokenHash: key(),
+        createdAt: now,
+        lastSeenAt: now,
+      });
+      await c.db.insert("requests", {
+        pointId,
+        deviceId,
+        status: "waiting",
+        createdAt: now,
+        expiresAt: now + 600000,
+        retryAt: now + 1200000,
+        idempotencyKey: key(),
+      });
+    }
+  });
+  const result = await as("admin").query(api.admin.overview, {});
+  expect(result.stats).toMatchObject({
+    waiting: 1001,
+    pickupsToday: 4000,
+    expiredToday: 1001,
+  });
+});

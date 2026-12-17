@@ -36,6 +36,7 @@ const current = {
   }),
   summary,
 };
+export const receipt = v.object({ ...clock, request: current.request });
 export const created = v.object(current);
 export const studentState = v.union(
   v.object({ ...clock, state: v.literal("none") }),

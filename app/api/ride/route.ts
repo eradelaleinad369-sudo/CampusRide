@@ -6,6 +6,44 @@ import { digest, passwordHash, issueToken } from "@/lib/auth/crypto";
 import { SESSION_COOKIE, SESSION_HINT_COOKIE } from "@/lib/auth/session";
 import { randomBytes } from "node:crypto";
 
+// Smooth local bursts without relying on process memory for correctness.
+// Each server instance has its own bounded FIFO. Convex enforces all limits.
+const waiting: Array<() => void> = [];
+let running = 0;
+async function admit<T>(write: () => Promise<T>): Promise<T> {
+  if (running < 6) running++;
+  else {
+    if (waiting.length >= 128)
+      throw new ConvexError({
+        code: "RATE_LIMITED",
+        message: "Busy. Try again shortly.",
+      });
+    await new Promise<void>((resolve) => waiting.push(resolve));
+  }
+  try {
+    return await write();
+  } finally {
+    const next = waiting.shift();
+    if (next) next();
+    else running--;
+  }
+}
+
+// A failed write or a lost response can safely replay the same device/key.
+// Domain errors (including rate limits) must reach the caller immediately.
+async function retrySubmission<T>(operation: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (error instanceof ConvexError || attempt >= 2) throw error;
+      await new Promise((resolve) =>
+        setTimeout(resolve, (40 + Math.random() * 80) * 2 ** attempt),
+      );
+    }
+  }
+}
+
 export async function POST(req: NextRequest) {
   const secret = process.env.RIDE_SECRET,
     url = process.env.NEXT_PUBLIC_CONVEX_URL;
@@ -129,7 +167,7 @@ export async function POST(req: NextRequest) {
         fields.hash = await passwordHash(address, password);
       }
       const commands = {
-        createRequest: api.student.createRequest,
+        createRequest: api.student.enqueue,
         acceptAssignment: api.driver.acceptAssignment,
         markEnRoute: api.driver.markEnRoute,
         cancelAssignment: api.driver.cancelAssignment,
@@ -154,6 +192,24 @@ export async function POST(req: NextRequest) {
       if (op === "createRequest" && !req.cookies.has(deviceCookie))
         return error("UNAUTHORIZED");
       // Never let a caller override a server-derived credential.
+      if (op === "createRequest") {
+        const receipt = await admit(() =>
+          retrySubmission(() =>
+            client.mutation(api.student.enqueue, {
+              ...auth,
+              pointId: fields.pointId,
+              idempotencyKey: key,
+            }),
+          ),
+        );
+        const summary = await retrySubmission(() =>
+          client.query(api.student.locationSummary, {
+            pointId: receipt.request.pointId,
+          }),
+        );
+
+        return NextResponse.json({ ...receipt, summary });
+      }
       result = await client.mutation(commands[op as keyof typeof commands], {
         ...fields,
         ...(op === "presence" ? {} : { idempotencyKey: key }),

@@ -81,20 +81,31 @@ export async function overviewFor(
 ): Promise<AdminOverviewResponse> {
   await requireAdmin(c, token);
   const rows = await summaries(c);
-  const today = await bounded(
-    c.db
-      .query("requests")
-      .withIndex("closed", (q) => q.gte("closedAt", lagosMidnight(Date.now())))
-      .take(5001),
-    5000,
-  );
-  const live = await bounded(
-    c.db
-      .query("assignments")
-      .withIndex("open", (q) => q.eq("closedAt", undefined))
-      .take(201),
-    200,
-  );
+  const day = lagosMidnight(Date.now());
+  const totals = await c.db
+    .query("dailyStats")
+    .withIndex("by_day", (q) => q.eq("day", day))
+    .unique();
+  let pickupsToday = totals?.pickups ?? 0,
+    expiredToday = totals?.expired ?? 0,
+    activeDrivers = 0;
+  for await (const row of c.db
+    .query("requests")
+    .withIndex("unreported", (q) =>
+      q.eq("counted", undefined).gte("closedAt", day),
+    )) {
+    if (row.status === "picked_up") pickupsToday++;
+    if (row.status === "expired") expiredToday++;
+  }
+  for await (const _driver of c.db
+    .query("drivers")
+    .withIndex("by_active", (q) => q.eq("active", true)))
+    activeDrivers++;
+  const live = [];
+  for await (const trip of c.db
+    .query("assignments")
+    .withIndex("open", (q) => q.eq("closedAt", undefined)))
+    live.push(trip);
   return {
     serverTime: iso(),
     summaries: rows,
@@ -102,16 +113,9 @@ export async function overviewFor(
       waiting: rows.reduce((n, r) => n + r.available, 0),
       reserved: rows.reduce((n, r) => n + r.reserved, 0),
       enRoute: rows.reduce((n, r) => n + r.enRouteDrivers, 0),
-      pickupsToday: today.filter((r) => r.status === "picked_up").length,
-      expiredToday: today.filter((r) => r.status === "expired").length,
-      activeDrivers: (
-        await bounded(
-          c.db
-            .query("drivers")
-            .withIndex("by_active", (q) => q.eq("active", true))
-            .take(1001),
-        )
-      ).length,
+      pickupsToday,
+      expiredToday,
+      activeDrivers,
     },
     liveAssignments: (
       await Promise.all(live.map((t) => assignmentRow(c, t)))

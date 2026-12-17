@@ -19,7 +19,7 @@ import {
 } from "./auth";
 import { v } from "convex/values";
 import { point } from "./schema";
-import { bounded, demand } from "./lib/demand";
+import { demand } from "./lib/demand";
 import {
   PICKUP_POINTS,
   PASSENGER_CAPACITY,
@@ -77,13 +77,9 @@ export async function reconcileRecommendations(c: MutationCtx): Promise<void> {
     ]),
   );
   const occupied = new Set<string>();
-  for (const o of await bounded(
-    c.db
-      .query("recommendationOffers")
-      .withIndex("by_status_expiry", (q) => q.eq("status", "pending"))
-      .take(201),
-    200,
-  )) {
+  for await (const o of c.db
+    .query("recommendationOffers")
+    .withIndex("by_status_expiry", (q) => q.eq("status", "pending"))) {
     const d = await c.db.get(o.driverId);
     const remaining = slots.get(o.pointId)!;
     if (o.expiresAt <= now) await release(c, o, "expired");
@@ -100,16 +96,13 @@ export async function reconcileRecommendations(c: MutationCtx): Promise<void> {
     }
   }
   if (![...slots.values()].some(Boolean)) return;
-  const drivers = await bounded(
-    c.db
-      .query("drivers")
-      .withIndex("presence", (q) =>
-        q.eq("active", true).gt("lastSeenAt", now - presenceMs),
-      )
-      .take(201),
-    200,
-  );
-  for (const d of drivers) {
+  const drivers = c.db
+    .query("drivers")
+    .withIndex("presence", (q) =>
+      q.eq("active", true).gt("lastSeenAt", now - presenceMs),
+    );
+  for await (const d of drivers) {
+    if (![...slots.values()].some(Boolean)) break;
     if (occupied.has(d._id) || !(await eligible(c, d))) continue;
     const pointId = ranked
       .map((x) => x.summary.pointId)

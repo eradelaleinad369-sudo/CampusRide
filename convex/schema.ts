@@ -87,7 +87,13 @@ export default defineSchema({
     lastRequestAt: opt(n),
     lastRequestId: opt(request),
   }).index("by_token", ["tokenHash"]),
+  offerWork: table({ createdAt: n }),
+  dailyStats: table({ day: n, pickups: n, expired: n }).index("by_day", [
+    "day",
+  ]),
   requests: table({
+    counted: opt(b),
+    rateLane: opt(n),
     deviceId: v.id("devices"),
     pointId: point,
     status: requestStatus,
@@ -106,6 +112,8 @@ export default defineSchema({
     .index("by_assignment", ["assignmentId"])
     .index("by_idempotency", ["idempotencyKey"])
     .index("closed", ["closedAt"])
+    .index("unreported", ["counted", "closedAt"])
+    .index("rate_lane", ["rateLane", "createdAt"])
     .index("created", ["createdAt"]),
   assignments: table({
     driverId: driver,

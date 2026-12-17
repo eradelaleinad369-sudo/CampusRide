@@ -1,5 +1,5 @@
 import type { QueryCtx } from "../_generated/server";
-import type { Doc } from "../_generated/dataModel";
+import type { Doc, Id } from "../_generated/dataModel";
 import { iso } from "../auth";
 import {
   PASSENGER_CAPACITY,
@@ -11,7 +11,7 @@ export function queue(
   p: PickupPointId,
   status: "waiting" | "reserved" = "waiting",
 ) {
-  // Earlier requests may have a longer lifetime. Keep FIFO across the change.
+  // FIFO for reservation. Summaries use the expiry index to skip overdue rows.
   return c.db
     .query("requests")
     .withIndex("by_status_point_created", (q) =>
@@ -37,30 +37,48 @@ export async function bounded<T>(rows: Promise<T[]>, max = 1000) {
   return result;
 }
 export async function demand(c: QueryCtx, pointId: PickupPointId) {
-  const [waiting, reserved, trips] = await Promise.all([
-    bounded(queue(c, pointId).take(1001)),
-    bounded(queue(c, pointId, "reserved").take(1001)),
-    bounded(
-      c.db
-        .query("assignments")
-        .withIndex("by_point_status", (q) =>
-          q.eq("pointId", pointId).eq("status", "en_route"),
-        )
-        .take(1001),
-    ),
-  ]);
-  const live = new Set(reserved.map((r) => r.assignmentId));
-  const oldest = waiting[0]?.createdAt;
+  // At 100 joins per ten seconds and a ten-minute lifetime there can
+  // be at most 6000 live requests across all stops. Never truncate a count.
+  const active = (status: "waiting" | "reserved") =>
+    c.db
+      .query("requests")
+      .withIndex("by_status_point_expiry", (q) =>
+        q
+          .eq("status", status)
+          .eq("pointId", pointId)
+          .gt("expiresAt", Date.now()),
+      );
+  let available = 0,
+    reserved = 0,
+    oldest: number | undefined,
+    enRouteDrivers = 0;
+  for await (const row of active("waiting")) {
+    available++;
+    oldest = Math.min(oldest ?? row.createdAt, row.createdAt);
+  }
+  const live = new Set<Id<"assignments">>();
+  for await (const row of active("reserved")) {
+    reserved++;
+    if (row.assignmentId) live.add(row.assignmentId);
+  }
+  if (live.size)
+    for await (const trip of c.db
+      .query("assignments")
+      .withIndex("by_point_status", (q) =>
+        q.eq("pointId", pointId).eq("status", "en_route"),
+      )) {
+      if (live.has(trip._id)) enRouteDrivers++;
+    }
   return {
     oldest,
     summary: {
       pointId,
-      available: waiting.length,
-      reserved: reserved.length,
-      enRouteDrivers: trips.filter((t) => live.has(t._id)).length,
+      available,
+      reserved,
+      enRouteDrivers,
       oldestWaitSeconds:
         oldest === undefined ? null : Math.floor((Date.now() - oldest) / 1000),
-      recommendationEligible: waiting.length >= PASSENGER_CAPACITY,
+      recommendationEligible: available >= PASSENGER_CAPACITY,
       updatedAt: iso(),
     },
   };

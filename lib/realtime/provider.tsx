@@ -34,13 +34,18 @@ export function ConvexClientProvider({ children }: { children: ReactNode }) {
     let active = true;
     const client = new ConvexClient(process.env.NEXT_PUBLIC_CONVEX_URL!);
     let stop: (() => void) | undefined;
+    let authenticated = false;
     function confirm() {
       stop?.();
       stop = client.onUpdate(
         api.student.getLocationSummaries,
         { connection: crypto.randomUUID() },
         () => {
-          if (active) setStatus("live");
+          // Only the reconnect handshake needs a unique subscription.
+          // Keep the shared demand query for subsequent updates.
+          stop?.();
+          stop = undefined;
+          if (active && authenticated) setStatus("live");
         },
         () => setStatus("offline"),
       );
@@ -76,6 +81,7 @@ export function ConvexClientProvider({ children }: { children: ReactNode }) {
       },
       (ok) => {
         if (!active) return;
+        authenticated = ok;
         if (ok) {
           setSocket(client);
           confirm();
@@ -89,7 +95,7 @@ export function ConvexClientProvider({ children }: { children: ReactNode }) {
     let lost = false;
     const monitor = client.subscribeToConnectionState((state) => {
       if (!state.isWebSocketConnected) lost = true;
-      else if (lost && stop) {
+      else if (lost && authenticated) {
         lost = false;
         confirm();
       }

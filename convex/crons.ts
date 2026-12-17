@@ -12,4 +12,9 @@ jobs.interval(
   { minutes: 1 },
   internal.internal.expireRecommendations,
 );
+jobs.interval(
+  "daily statistics",
+  { minutes: 1 },
+  internal.internal.compactToday,
+);
 export default jobs;
